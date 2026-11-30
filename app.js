@@ -45,6 +45,15 @@ const NOTE_FREQS = {
   'C6': 1046.50
 };
 
+// Melody's AI voice (2026-11-30): ElevenLabs Aria via the melody-tts
+// Supabase Edge Function (see melody-tts-edge-function.ts).
+// Set MELODY_TTS_ANON_KEY to the project's anon key (Supabase Settings
+// -> API Keys — the same key kineticAI uses). Until both are set, Melody
+// just uses the built-in browser voice as before. The ElevenLabs key
+// itself lives ONLY as a secret on the Edge Function, never here.
+const MELODY_TTS_URL = 'https://thmzulwgpxinidzawnne.supabase.co/functions/v1/melody-tts';
+const MELODY_TTS_ANON_KEY = 'YOUR_SUPABASE_ANON_KEY_HERE';
+
 class AudioEngine {
   constructor() {
     this.ctx = null;
@@ -208,6 +217,47 @@ class AudioEngine {
   }
 
   speakNarration(text) {
+    if (this.isMuted || !text) return;
+    // Stop whatever Melody is currently saying.
+    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
+    if (this._aiAudio) { try { this._aiAudio.pause(); } catch (e) {} this._aiAudio = null; }
+    // AI voice first (Aria), built-in voice if that is not set up or fails.
+    this._speakAI(text);
+  }
+
+  async _speakAI(text) {
+    try {
+      if (MELODY_TTS_URL && MELODY_TTS_ANON_KEY && MELODY_TTS_ANON_KEY !== 'YOUR_SUPABASE_ANON_KEY_HERE') {
+        if (!this._aiCache) this._aiCache = new Map();
+        // Reuse audio for lines Melody says often (alphabet, lessons):
+        // repeats then cost no ElevenLabs characters.
+        let url = this._aiCache.get(text);
+        if (!url) {
+          const res = await fetch(MELODY_TTS_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'apikey': MELODY_TTS_ANON_KEY,
+              'Authorization': 'Bearer ' + MELODY_TTS_ANON_KEY,
+            },
+            body: JSON.stringify({ text }),
+          });
+          if (!res.ok) throw new Error('melody-tts ' + res.status);
+          const blob = await res.blob();
+          url = URL.createObjectURL(blob);
+          this._aiCache.set(text, url);
+        }
+        const a = new Audio(url);
+        a.volume = 1;
+        this._aiAudio = a;
+        await a.play();
+        return;
+      }
+    } catch (e) { /* fall through to the built-in voice */ }
+    this._speakBuiltIn(text);
+  }
+
+  _speakBuiltIn(text) {
     if (this.isMuted || !window.speechSynthesis) return;
     try {
       window.speechSynthesis.cancel();
