@@ -54,6 +54,22 @@ const NOTE_FREQS = {
 const MELODY_TTS_URL = 'https://thmzulwgpxinidzawnne.supabase.co/functions/v1/melody-tts';
 const MELODY_TTS_ANON_KEY = 'YOUR_SUPABASE_ANON_KEY_HERE';
 
+// --- Email accounts (2026-11-30): real accounts via Supabase Auth, in a
+// NEW Supabase project just for the kids site (Jordan's choice — separate
+// from kineticAI, which the Melody voice uses). Fill in the two values
+// from the new project's Settings -> API Keys, and run
+// melody-accounts-supabase.sql in its SQL Editor. Until both are set, the
+// site works exactly as before: guest progress in this browser only, and
+// sign-up just unlocks VIP locally. The anon key is publishable (safe in
+// frontend code); never put a service_role key here.
+const MELODY_SUPABASE_URL = 'YOUR_MELODY_SUPABASE_URL';
+const MELODY_SUPABASE_ANON_KEY = 'YOUR_MELODY_SUPABASE_ANON_KEY';
+const MELODY_SITE_URL = 'https://cjay-dev-arch.github.io/Chord-progression-/';
+let supabaseClient = null; // set by initAuth() once the keys are filled in
+let authApplying = false; // in-flight guard so one sign-in is applied once
+let authAppliedFor = null; // user id whose session is already applied
+let cloudSaveTimer = null;
+
 class AudioEngine {
   constructor() {
     this.ctx = null;
@@ -864,6 +880,7 @@ function saveState() {
   localStorage.setItem('melody_minds_condensed_v2', JSON.stringify(state));
   updateTopBar();
   renderMascotAccessory();
+  scheduleCloudSave();
 }
 
 function updateTopBar() {
@@ -923,6 +940,10 @@ function updateTopBar() {
     }
   }
 
+  // Sign-out button (Parent Zone) only makes sense once signed in.
+  const signOutBtn = document.getElementById('btn-sign-out');
+  if (signOutBtn) signOutBtn.style.display = state.user.signedIn ? '' : 'none';
+
   // Parent view tier indicator
   const parentTier = document.getElementById('parent-membership-tier');
   const parentDesc = document.getElementById('parent-membership-desc');
@@ -973,7 +994,7 @@ function showView(viewId) {
 }
 
 // --- 5. VIP PASS & AUTHENTICATION HANDLERS ---
-let authMode = 'signup'; // 'signup' | 'signin'
+let authMode = 'signup'; // 'signup' | 'signin' | 'reset'
 let selectedInstrument = 'piano';
 
 function switchVipTab(tab) {
@@ -1017,45 +1038,123 @@ function pickInstrument(inst, el) {
   }
 }
 
-function toggleAuthMode() {
-  authMode = authMode === 'signup' ? 'signin' : 'signup';
+// Auth form modes: 'signup' (new account), 'signin' (existing account),
+// 'reset' (parent clicked the password-reset link and picks a new one).
+function setAuthMode(mode) {
+  authMode = mode;
   const title = document.getElementById('form-auth-title');
   const subtitle = document.getElementById('form-auth-subtitle');
   const submitBtn = document.getElementById('auth-submit-btn');
   const prompt = document.getElementById('auth-toggle-prompt');
   const link = document.getElementById('auth-toggle-link');
+  const toggleRow = document.getElementById('auth-toggle-row');
+  const forgotLink = document.getElementById('auth-forgot-link');
+  const nameField = document.getElementById('auth-name-field');
+  const emailField = document.getElementById('auth-email-field');
+  const nameInput = document.getElementById('auth-child-name');
   // FIX: guard - .parentElement on a missing element used to throw here.
   const instPickerEl = document.getElementById('instrument-picker');
   const instPicker = instPickerEl ? instPickerEl.parentElement : null;
   const setText = (el, txt) => { if (el) el.textContent = txt; };
+  const show = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
 
-  if (authMode === 'signin') {
+  if (mode === 'reset') {
+    setText(title, 'Choose a New Password');
+    setText(subtitle, 'Type your new password below, then save it.');
+    setText(submitBtn, 'Save New Password 🔒');
+    show(nameField, false);
+    show(emailField, false);
+    show(toggleRow, false);
+    show(forgotLink, false);
+    if (instPicker) instPicker.style.display = 'none';
+    if (nameInput) nameInput.required = false;
+  } else if (mode === 'signin') {
     setText(title, 'Welcome Back, Musical Explorer!');
     setText(subtitle, 'Sign in to access your Unlimited Lifes and saved quests.');
     setText(submitBtn, 'Sign In to My Account 🚀');
     setText(prompt, "Don't have an account yet?");
     setText(link, 'Create free account');
+    show(nameField, false);
+    show(emailField, true);
+    show(toggleRow, true);
+    show(forgotLink, true);
     if (instPicker) instPicker.style.display = 'none';
+    if (nameInput) nameInput.required = false;
   } else {
     setText(title, 'Create Your Free Musical Account');
     setText(subtitle, 'Get instant Unlimited Lifes, +100 bonus stars, and save your progress!');
     setText(submitBtn, '🚀 Unlock Unlimited Lifes & Start Playing!');
     setText(prompt, 'Already have an account?');
     setText(link, 'Sign In here');
+    show(nameField, true);
+    show(emailField, true);
+    show(toggleRow, true);
+    show(forgotLink, false);
     if (instPicker) instPicker.style.display = 'block';
+    if (nameInput) nameInput.required = true;
   }
 }
 
-function handleAuthSubmit(e) {
+function toggleAuthMode() {
+  setAuthMode(authMode === 'signup' ? 'signin' : 'signup');
+}
+
+async function handleAuthSubmit(e) {
   e.preventDefault();
   const nameInput = document.getElementById('auth-child-name');
   const emailInput = document.getElementById('auth-email');
-  const stageName = nameInput ? nameInput.value.trim() : 'DJ Leo';
-  const email = emailInput ? emailInput.value.trim() : 'parent@example.com';
+  const passInput = document.getElementById('auth-password');
+  const stageName = (nameInput ? nameInput.value.trim() : '') || 'DJ Leo';
+  const email = emailInput ? emailInput.value.trim() : '';
+  const password = passInput ? passInput.value : '';
 
+  // Reset-password mode: the parent clicked the link in the reset email
+  // and is choosing a new password (the recovery session is already live).
+  if (authMode === 'reset') {
+    if (!supabaseClient) { showToast('Accounts are not set up yet — ask a grown-up to finish the setup.'); return; }
+    if (!password || password.length < 6) { showToast('Choose a password with at least 6 characters 🔒'); return; }
+    const { error } = await supabaseClient.auth.updateUser({ password });
+    if (error) { showToast(error.message); return; }
+    showToast('Password updated! You are signed in 🎉');
+    setAuthMode('signin');
+    showView('home');
+    return;
+  }
+
+  // Real email accounts, when Supabase is configured.
+  if (supabaseClient) {
+    if (!email || !password) { showToast('Enter your email and password ✉️'); return; }
+    if (authMode === 'signup') {
+      if (password.length < 6) { showToast('Choose a password with at least 6 characters 🔒'); return; }
+      const { data, error } = await supabaseClient.auth.signUp({
+        email,
+        password,
+        options: { data: { stage_name: stageName }, emailRedirectTo: MELODY_SITE_URL },
+      });
+      if (error) { showToast(error.message); return; }
+      if (data.session) {
+        // Email confirmation is off: the account is live right away.
+        await applySignedInSession(data.session);
+      } else {
+        // Email confirmation is on (the safe default): the parent clicks
+        // the link in the email, then signs in.
+        showToast('Check your email to confirm the account, then sign in! 📧');
+        setAuthMode('signin');
+      }
+      return;
+    }
+    // Sign in to an existing account.
+    const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+    if (error) { showToast(error.message); return; }
+    await applySignedInSession(data.session);
+    return;
+  }
+
+  // No Supabase configured yet: the old local behaviour — the account lives
+  // in this browser only, and VIP unlocks right away.
   state.user.signedIn = true;
-  state.user.stageName = stageName || 'DJ Leo';
-  state.user.parentEmail = email;
+  state.user.stageName = stageName;
+  state.user.parentEmail = email || 'parent@example.com';
   state.user.instrument = selectedInstrument;
   state.user.unlimitedLives = true;
   state.user.lives = Infinity;
@@ -1075,6 +1174,145 @@ function handleAuthSubmit(e) {
   setTimeout(() => {
     showView('home');
   }, 1200);
+}
+
+// --- Email accounts: Supabase Auth + cloud save (2026-11-30) ---
+// The account (parent email + password) owns one row in melody_accounts.
+// Sign-in loads that row; every save also writes it back (debounced), so
+// progress follows the person to any device. Guests keep playing with
+// localStorage only, exactly as before.
+
+async function initAuth() {
+  try {
+    if (!window.supabase) return; // CDN didn't load — guest mode
+    if (!MELODY_SUPABASE_URL || MELODY_SUPABASE_URL.indexOf('YOUR_') === 0) return;
+    if (!MELODY_SUPABASE_ANON_KEY || MELODY_SUPABASE_ANON_KEY.indexOf('YOUR_') === 0) return;
+    supabaseClient = window.supabase.createClient(MELODY_SUPABASE_URL, MELODY_SUPABASE_ANON_KEY);
+    supabaseClient.auth.onAuthStateChange(async (event, session) => {
+      if (event === 'SIGNED_IN' && session) await applySignedInSession(session);
+      else if (event === 'PASSWORD_RECOVERY') {
+        setAuthMode('reset');
+        showView('vip');
+        switchVipTab('signup');
+        showToast('Choose a new password below 🔒');
+      }
+    });
+    const { data } = await supabaseClient.auth.getSession();
+    if (data && data.session) await applySignedInSession(data.session);
+  } catch (e) { /* guest mode — the site works without accounts */ }
+}
+
+async function applySignedInSession(session) {
+  if (!session || !session.user) return;
+  if (authAppliedFor === session.user.id || authApplying) return;
+  authApplying = true;
+  try {
+    const result = await loadCloudState(session);
+    if (result === 'migrated') {
+      // First time on this account: the welcome grant, then it is saved
+      // to the cloud with the rest of the progress.
+      const stageName = (session.user.user_metadata && session.user.user_metadata.stage_name)
+        || state.user.stageName || 'DJ Leo';
+      state.user.signedIn = true;
+      state.user.stageName = stageName;
+      state.user.parentEmail = session.user.email || state.user.parentEmail;
+      state.user.instrument = selectedInstrument;
+      state.user.unlimitedLives = true;
+      state.user.lives = Infinity;
+      if (state.user.tier === 'free') state.user.tier = 'rocker';
+      const activeLearner = getActiveLearner();
+      activeLearner.name = stageName;
+      activeLearner.stars += 100; // Welcome reward!
+      saveState();
+      audio.playFanfare();
+      triggerConfetti();
+      showToast(`🎉 Welcome ${stageName}! UNLIMITED LIFES UNLOCKED! 💛 +100 Stars!`);
+      setTimeout(() => { showView('home'); }, 1200);
+    } else if (result === 'cloud') {
+      state.user.signedIn = true;
+      state.user.parentEmail = session.user.email || state.user.parentEmail;
+      saveState();
+      showToast(`Welcome back, ${state.user.stageName}! 🎵`);
+      showView('home');
+    }
+    authAppliedFor = session.user.id;
+  } finally {
+    authApplying = false;
+  }
+}
+
+// Returns 'cloud' (a saved account was loaded), 'migrated' (no saved
+// account yet — this browser's progress was moved up to the account),
+// or null (no session / error — keep playing as a guest).
+async function loadCloudState(session) {
+  if (!supabaseClient || !session) return null;
+  try {
+    const { data, error } = await supabaseClient
+      .from('melody_accounts')
+      .select('state')
+      .eq('user_id', session.user.id)
+      .maybeSingle();
+    if (error) return null;
+    if (data && data.state && typeof data.state === 'object') {
+      state = { ...state, ...data.state };
+      state.user.signedIn = true;
+      state.user.parentEmail = session.user.email || state.user.parentEmail;
+      updateTopBar();
+      renderHomeSubjects();
+      renderMascotAccessory();
+      return 'cloud';
+    }
+    state.user.signedIn = true;
+    state.user.parentEmail = session.user.email || state.user.parentEmail;
+    await saveCloudState();
+    updateTopBar();
+    renderHomeSubjects();
+    renderMascotAccessory();
+    return 'migrated';
+  } catch (e) { return null; }
+}
+
+function scheduleCloudSave() {
+  if (!supabaseClient || !state.user.signedIn) return;
+  if (cloudSaveTimer) clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = setTimeout(() => { saveCloudState(); }, 1000);
+}
+
+async function saveCloudState() {
+  if (!supabaseClient || !state.user.signedIn) return;
+  try {
+    const { data } = await supabaseClient.auth.getSession();
+    if (!data || !data.session) return;
+    await supabaseClient.from('melody_accounts').upsert({
+      user_id: data.session.user.id,
+      state: JSON.parse(JSON.stringify(state)),
+      updated_at: new Date().toISOString(),
+    });
+  } catch (e) { /* next save retries — local progress is never lost */ }
+}
+
+async function signOutAccount() {
+  if (!state.user.signedIn && !supabaseClient) { showToast('You are already playing as a guest 🎵'); return; }
+  try { if (supabaseClient) await supabaseClient.auth.signOut(); } catch (e) {}
+  authAppliedFor = null;
+  state.user.signedIn = false;
+  state.user.unlimitedLives = false;
+  state.user.tier = 'free';
+  state.user.lives = 3;
+  saveState();
+  updateTopBar();
+  showToast('Signed out — playing as a guest 🎵');
+  showView('home');
+}
+
+async function sendPasswordReset() {
+  const emailInput = document.getElementById('auth-email');
+  const email = emailInput ? emailInput.value.trim() : '';
+  if (!supabaseClient) { showToast('Accounts are not set up yet — ask a grown-up to finish the setup.'); return; }
+  if (!email) { showToast('Type your email above first, then tap Forgot password ✉️'); return; }
+  const { error } = await supabaseClient.auth.resetPasswordForEmail(email, { redirectTo: MELODY_SITE_URL });
+  if (error) { showToast(error.message); return; }
+  showToast('Reset link sent! Check your email 📧');
 }
 
 function activateTier(tierId) {
@@ -2781,6 +3019,7 @@ function cycleOrAddProfile() {
 // --- INITIALIZE ON LOAD ---
 window.addEventListener('DOMContentLoaded', () => {
   loadState();
+  initAuth();
   updateTopBar();
   renderAlphabetStrip();
   setupPiano();
@@ -2847,6 +3086,9 @@ window.switchVipTab = switchVipTab;
 window.pickInstrument = pickInstrument;
 window.toggleAuthMode = toggleAuthMode;
 window.handleAuthSubmit = handleAuthSubmit;
+window.signOutAccount = signOutAccount;
+window.sendPasswordReset = sendPasswordReset;
+window.setAuthMode = setAuthMode;
 window.activateTier = activateTier;
 window.refillGuestLives = refillGuestLives;
 window.playAlphaKey = playAlphaKey;
